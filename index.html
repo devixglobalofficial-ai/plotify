@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plotify: homes, plots and rooms</title>
+<meta name="description" content="Find apartments, houses, plots and PG rooms for sale and rent across India. Search by city, locality and budget and contact owners directly on Plotify.">
+<meta property="og:site_name" content="Plotify">
+<meta property="og:title" content="Plotify: homes, plots and rooms">
+<meta property="og:description" content="Search apartments, houses, plots and PG rooms for sale and rent. Contact owners directly.">
+<meta property="og:type" content="website">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -46,6 +51,10 @@ header.top .wrap{display:flex;align-items:center;justify-content:space-between;m
 .btn.primary{background:var(--cobalt);border-color:var(--cobalt);color:var(--cobalt-ink)}
 .btn.primary:hover:not(:disabled){filter:brightness(1.08)}
 .btn.small{padding:5px 10px;font-size:.88rem}
+a.btn{display:inline-block;text-decoration:none;color:var(--ink)}
+a.btn.primary{color:var(--cobalt-ink)}
+.pay{background:var(--paper);border:1px solid var(--line);border-radius:10px;padding:12px 14px;margin:12px 0}
+.pay code{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:1px 7px;word-break:break-all}
 
 .hero{padding:44px 0 36px}
 .hero .wrap{display:grid;grid-template-columns:1.05fr .95fr;gap:40px;align-items:center}
@@ -178,6 +187,7 @@ footer{border-top:1px solid var(--line);padding:22px 0;color:var(--muted);font-s
     <div class="top-actions">
       <button class="btn" id="savedTop" type="button">Saved (0)</button>
       <button class="btn" id="mineBtn" type="button" hidden>My listings</button>
+      <a class="btn" id="adminLink" href="admin.html" hidden>Admin</a>
       <button class="btn" id="authBtn" type="button">Log in</button>
       <button class="btn primary" id="postBtn" type="button">Post property</button>
     </div>
@@ -248,6 +258,7 @@ footer{border-top:1px solid var(--line);padding:22px 0;color:var(--muted);font-s
 
 <dialog id="detail" aria-labelledby="dTitle"></dialog>
 <dialog id="mine" class="mine" aria-labelledby="mTitle"></dialog>
+<dialog id="boost" aria-labelledby="bTitle"></dialog>
 
 <dialog id="auth" aria-labelledby="authTitle">
   <div class="dlg-h"><h2 id="authTitle">Log in</h2><button class="x" type="button" data-close aria-label="Close">&times;</button></div>
@@ -324,6 +335,9 @@ const sb = (window.supabase && !SUPABASE_URL.includes('YOUR-PROJECT'))
 /* ============ 2. State and helpers ============ */
 let listings = [];
 const baseCities = ['Bengaluru','Delhi','Mumbai','Patna','Ranchi'];
+/* Paid featured listings: change the UPI ID and plan prices here */
+const UPI_ID = '9113761062@kotakbank', UPI_NAME = 'Plotify';
+const BOOST_PLANS = [{days:7, price:199}, {days:15, price:349}, {days:30, price:599}];
 const budgets = {
   buy:  [['Any',0],['Up to ₹50 L',5000000],['Up to ₹1 Cr',10000000],['Up to ₹2 Cr',20000000]],
   rent: [['Any',0],['Up to ₹15,000',15000],['Up to ₹30,000',30000],['Up to ₹70,000',70000]],
@@ -354,7 +368,7 @@ function mapRow(r){
   return {
     id:r.id, owner_id:r.owner_id, mode:r.mode, type:r.type, title:r.title, city:r.city, loc:r.locality,
     price:Number(r.price), area:r.area_sqft, bhk:r.bhk, desc:r.description || '', am:r.amenities || [],
-    v:r.is_verified, ft:live, status:r.status, reject:r.reject_reason, created:r.created_at, hue:r.id % 6,
+    v:r.is_verified, ft:live, ftUntil:r.featured_until, status:r.status, reject:r.reject_reason, created:r.created_at, hue:r.id % 6,
     images:(r.property_images || []).slice().sort((a,b) => a.position - b.position).map(i => imgUrl(i.path))
   };
 }
@@ -480,6 +494,13 @@ function setMode(m){
 function updateTop(){
   $('#authBtn').textContent = state.user ? 'Log out' : 'Log in';
   $('#mineBtn').hidden = !state.user;
+  $('#adminLink').hidden = !(state.user && state.isAdmin);
+}
+async function loadRole(){
+  state.isAdmin = false;
+  if(!sb || !state.user) return;
+  const {data} = await sb.from('profiles').select('role').eq('id', state.user.id).maybeSingle();
+  state.isAdmin = !!data && data.role === 'admin';
 }
 
 /* ============ 5. Login and sign up ============ */
@@ -530,8 +551,9 @@ async function doAuth(){
 }
 async function afterAuth(){
   updateTop();
-  await Promise.all([loadListings(), loadFavs()]);
+  await Promise.all([loadListings(), loadFavs(), loadRole()]);
   state.loading = false;
+  updateTop();
   buildCities(); render();
 }
 
@@ -555,6 +577,7 @@ function openDetail(id){
       </div>
       <p>${esc(l.desc)}</p>
       ${l.am.length ? `<div class="tags">${l.am.map(a => `<span>${esc(a)}</span>`).join('')}</div>` : ''}
+      <div style="margin:0 0 16px"><button class="btn small" type="button" data-share="${l.id}">Share this property</button></div>
       <div class="enq">
         <h3>Contact the owner</h3>
         <div class="row">
@@ -568,7 +591,24 @@ function openDetail(id){
       </div>
     </div>`;
   d.showModal();
+  history.replaceState(null, '', '?p=' + l.id);
+  document.title = l.title + ' in ' + l.loc + ', ' + l.city + ' | Plotify';
 }
+async function shareProp(id){
+  const l = listings.find(x => x.id === id); if(!l) return;
+  const url = location.origin + location.pathname + '?p=' + id;
+  const text = l.title + ', ' + l.loc + ', ' + l.city + '. ' + money(l);
+  if(navigator.share){
+    try{ await navigator.share({title:l.title, text, url}); return; }
+    catch(e){ if(e && e.name === 'AbortError') return; }
+  }
+  window.open('https://wa.me/?text=' + encodeURIComponent(text + '\n' + url), '_blank', 'noopener');
+}
+const BASE_TITLE = document.title;
+$('#detail').addEventListener('close', () => {
+  if(location.search.includes('p=')) history.replaceState(null, '', location.pathname);
+  document.title = BASE_TITLE;
+});
 async function sendEnquiry(btn){
   const id = +btn.dataset.id, err = $('#e-err');
   const name = $('#e-name').value.trim(), phone = $('#e-phone').value.trim(), message = $('#e-msg').value.trim();
@@ -679,14 +719,20 @@ async function openMine(){
     const r = await sb.from('enquiries').select('*').in('property_id', props.map(p => p.id)).order('created_at', {ascending:false});
     enq = r.data || [];
   }
+  let boosts = [];
+  { const br = await sb.from('boost_requests').select('property_id,status').eq('user_id', state.user.id); boosts = br.data || []; }
+  const pendingBoost = id => boosts.some(b => b.property_id === id && b.status === 'pending');
+  const shortDate = x => new Date(x).toLocaleDateString('en-IN', {day:'numeric', month:'short'});
   const title = id => (props.find(p => p.id === id) || {}).title || '';
   d.innerHTML = head + `<div class="dlg-b">
     <h3>Your properties</h3>
     ${props.length ? props.map(p => `
       <div class="mine-row">
         <div><b>${esc(p.title)}<span class="st ${esc(p.status)}">${esc(statusText[p.status] || p.status)}</span></b>
-          <small>${esc(money(p))}, ${esc(p.loc)}, ${esc(p.city)}${p.status === 'rejected' && p.reject ? '. Reason: ' + esc(p.reject) : ''}</small></div>
-        ${p.status === 'approved' ? `<button class="btn small" type="button" data-sold="${p.id}">Mark as sold</button>` : ''}
+          <small>${esc(money(p))}, ${esc(p.loc)}, ${esc(p.city)}${p.status === 'rejected' && p.reject ? '. Reason: ' + esc(p.reject) : ''}${p.ft && p.ftUntil ? '. Featured until ' + shortDate(p.ftUntil) : ''}</small></div>
+        ${p.status === 'approved' ? `<div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${pendingBoost(p.id) ? '<span class="st pending">Boost waiting for confirmation</span>' : `<button class="btn small" type="button" data-boost="${p.id}">${p.ft ? 'Extend boost' : 'Boost'}</button>`}
+          <button class="btn small" type="button" data-sold="${p.id}">Mark as sold</button></div>` : ''}
       </div>`).join('') : '<p class="note">You have not posted anything yet.</p>'}
     <h3 style="margin-top:22px">Enquiries received</h3>
     ${enq.length ? enq.map(e => `
@@ -701,6 +747,54 @@ async function markSold(id){
   if(error){ toast(error.message); return; }
   toast('Marked as sold');
   await loadListings(); render(); openMine();
+}
+
+/* ============ Paid featured listings (UPI, confirmed by admin) ============ */
+let boostState = {id:null, days:BOOST_PLANS[0].days};
+const boostPlan = () => BOOST_PLANS.find(p => p.days === boostState.days) || BOOST_PLANS[0];
+function drawBoost(l){
+  const pl = boostPlan();
+  const link = 'upi://pay?pa=' + encodeURIComponent(UPI_ID) + '&pn=' + encodeURIComponent(UPI_NAME) +
+               '&am=' + pl.price + '&cu=INR&tn=' + encodeURIComponent('Plotify boost ' + l.id);
+  $('#boost').innerHTML = `
+    <div class="dlg-h"><h2 id="bTitle">Boost your listing</h2><button class="x" type="button" data-close aria-label="Close">&times;</button></div>
+    <div class="dlg-b">
+      <p class="note">Featured listings appear first and get a Featured badge.<br><b>${esc(l.title)}</b></p>
+      <label class="f" for="b-plan">Choose a plan</label>
+      <select class="in" id="b-plan">${BOOST_PLANS.map(p => `<option value="${p.days}" ${p.days === boostState.days ? 'selected' : ''}>${p.days} days for ₹${num(p.price)}</option>`).join('')}</select>
+      <div class="pay"><b>Step 1.</b> Pay ₹${num(pl.price)} to UPI ID <code>${esc(UPI_ID)}</code>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <a class="btn primary small" href="${esc(link)}">Pay with UPI app</a>
+          <button class="btn small" type="button" data-copyupi>Copy UPI ID</button>
+        </div>
+      </div>
+      <div class="pay"><b>Step 2.</b> Enter the 12 digit UTR number shown in your payment app.
+        <input class="in" id="b-utr" inputmode="numeric" maxlength="12" placeholder="123456789012" style="margin-top:8px">
+      </div>
+      <p class="err" id="b-err" role="alert"></p>
+      <button class="btn primary" type="button" id="b-send" style="width:100%;padding:12px">I have paid, send for confirmation</button>
+      <p class="note" style="margin-top:10px">Your listing is featured after we confirm the payment, usually within a few hours.</p>
+    </div>`;
+}
+function openBoost(id){
+  const l = listings.find(x => x.id === id);
+  if(!l){ toast('Only live listings can be boosted.'); return; }
+  boostState = {id, days:BOOST_PLANS[0].days};
+  drawBoost(l);
+  $('#boost').showModal();
+}
+async function submitBoost(btn){
+  const err = $('#b-err'); err.textContent = '';
+  const utr = $('#b-utr').value.trim();
+  if(!/^\d{12}$/.test(utr)){ err.textContent = 'Enter the 12 digit UTR number from your payment app.'; $('#b-utr').focus(); return; }
+  const pl = boostPlan();
+  btn.disabled = true;
+  const {error} = await sb.from('boost_requests').insert({property_id:boostState.id, user_id:state.user.id, days:pl.days, amount:pl.price, utr});
+  btn.disabled = false;
+  if(error){ err.textContent = error.code === '23505' ? 'This UTR number was already used. Check the number and try again.' : error.message; return; }
+  $('#boost').close();
+  toast('Sent. We will confirm your payment shortly.');
+  openMine();
 }
 
 /* ============ 10. Plot layout map (hero) ============ */
@@ -779,8 +873,24 @@ document.addEventListener('click', e => {
     th.setAttribute('aria-current', 'true');
     return;
   }
+  const sh = e.target.closest('[data-share]'); if(sh){ shareProp(+sh.dataset.share); return; }
+  const bo = e.target.closest('[data-boost]'); if(bo){ openBoost(+bo.dataset.boost); return; }
+  if(e.target.closest('[data-copyupi]')){
+    navigator.clipboard.writeText(UPI_ID).then(() => toast('UPI ID copied')).catch(() => toast('UPI ID: ' + UPI_ID));
+    return;
+  }
+  if(e.target.id === 'b-send'){ submitBoost(e.target); return; }
   if(e.target.id === 'e-send'){ sendEnquiry(e.target); return; }
   const sold = e.target.closest('[data-sold]'); if(sold) markSold(+sold.dataset.sold);
+});
+
+document.addEventListener('change', e => {
+  if(e.target.id !== 'b-plan') return;
+  const utr = $('#b-utr').value;
+  boostState.days = +e.target.value;
+  const l = listings.find(x => x.id === boostState.id); if(!l) return;
+  drawBoost(l);
+  $('#b-utr').value = utr; $('#b-plan').focus();
 });
 
 const map = $('#map'), cap = $('#cap');
@@ -804,6 +914,8 @@ async function init(){
     }
   });
   await afterAuth();
+  const pid = +new URLSearchParams(location.search).get('p');
+  if(pid) openDetail(pid);
 }
 init();
 </script>
