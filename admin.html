@@ -163,6 +163,7 @@ dialog::backdrop{background:rgba(10,14,20,.55)}
     <div class="tabs" id="tabs" role="tablist">
       <button role="tab" type="button" data-tab="pending" aria-selected="true">Review queue<span class="dot" id="pendDot" hidden></span></button>
       <button role="tab" type="button" data-tab="listings" aria-selected="false">All listings</button>
+      <button role="tab" type="button" data-tab="boosts" aria-selected="false">Boosts<span class="dot" id="boostDot" hidden></span></button>
       <button role="tab" type="button" data-tab="enquiries" aria-selected="false">Enquiries</button>
       <button role="tab" type="button" data-tab="users" aria-selected="false">Users</button>
     </div>
@@ -248,14 +249,16 @@ const count = (table, f) => {
   return q.then(r => r.count || 0);
 };
 async function loadStats(){
-  const [pending, live, rejected, sold, newEnq, users] = await Promise.all([
+  const [pending, live, rejected, sold, newEnq, users, boosts] = await Promise.all([
     count('properties', q => q.eq('status','pending')),
     count('properties', q => q.eq('status','approved')),
     count('properties', q => q.eq('status','rejected')),
     count('properties', q => q.eq('status','sold')),
     count('enquiries',  q => q.eq('status','new')),
-    count('profiles')
+    count('profiles'),
+    count('boost_requests', q => q.eq('status','pending'))
   ]);
+  $('#boostDot').hidden = !boosts; $('#boostDot').textContent = boosts;
   const cards = [
     ['Waiting for review', pending, 'pending', '', pending > 0],
     ['Live listings', live, 'listings', 'approved', false],
@@ -281,9 +284,75 @@ async function loadTab(){
   try{
     if(S.tab === 'pending') await loadPending();
     else if(S.tab === 'listings') await loadListings();
+    else if(S.tab === 'boosts') await loadBoosts();
     else if(S.tab === 'enquiries') await loadEnquiries();
     else await loadUsers();
   } catch(e){ p.innerHTML = `<div class="empty">Could not load this section.<br><small>${esc(e.message)}</small></div>`; }
+}
+
+/* ---------- boost requests (paid featured listings) ---------- */
+S.boostStatus = 'pending'; S.boosts = new Map();
+async function loadBoosts(){
+  let q = sb.from('boost_requests')
+    .select('*, properties!property_id(title, city, locality, is_featured, featured_until), profiles!user_id(full_name)')
+    .order('created_at', {ascending:true}).limit(200);
+  if(S.boostStatus) q = q.eq('status', S.boostStatus);
+  const {data, error} = await q;
+  if(error){
+    if(/boost_requests/.test(error.message)) throw new Error('Run plotify_boosts.sql in Supabase first. ' + error.message);
+    throw error;
+  }
+  data.forEach(r => S.boosts.set(r.id, r));
+  $('#panel').innerHTML = `<div class="bar">
+      <select class="in" id="bStatus" aria-label="Boost status">
+        ${[['pending','Waiting for confirmation'],['approved','Approved'],['rejected','Rejected'],['','All']].map(o => `<option value="${o[0]}" ${S.boostStatus === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}
+      </select></div>` +
+    (data.length ? data.map(r => {
+      const p = r.properties || {};
+      return `<div class="row">
+        <div><b>₹${num(r.amount)} for ${r.days} days</b><span class="st ${r.status}">${esc(r.status)}</span>
+          <div>${esc(p.title || 'Removed listing')}${p.city ? ', ' + esc(p.locality) + ', ' + esc(p.city) : ''}</div>
+          <div class="muted">By ${esc((r.profiles || {}).full_name || 'Unknown')}, ${fmtDate(r.created_at)}</div>
+          <div>UTR: <b>${esc(r.utr)}</b></div>
+          ${r.note ? `<div class="muted">Note: ${esc(r.note)}</div>` : ''}</div>
+        ${r.status === 'pending' ? `<div class="pc-actions" style="margin:0">
+          <button class="btn primary small" data-bact="approve" data-id="${r.id}">Payment received</button>
+          <button class="btn danger small" data-bact="reject" data-id="${r.id}">Reject</button></div>` : ''}</div>`;
+    }).join('') : '<div class="empty">No boost requests here.</div>');
+}
+function doBoost(act, id){
+  const r = S.boosts.get(id); if(!r) return;
+  if(act === 'approve'){
+    openAction({
+      title: 'Confirm payment',
+      html: `<p style="margin-top:0">Check your bank or UPI app. Approve only if you received <b>₹${num(r.amount)}</b> with UTR <b>${esc(r.utr)}</b>.</p>
+        <p class="muted">The listing will be featured for ${r.days} days.</p>`,
+      cta: 'Approve and feature',
+      onOk: async () => {
+        const p = r.properties || {};
+        const base = (p.is_featured && p.featured_until && new Date(p.featured_until) > new Date()) ? new Date(p.featured_until) : new Date();
+        const until = new Date(base.getTime() + r.days * 864e5).toISOString();
+        let e = (await sb.from('properties').update({is_featured:true, featured_until:until}).eq('id', r.property_id)).error;
+        if(e) return e.message;
+        e = (await sb.from('boost_requests').update({status:'approved', decided_at:new Date().toISOString()}).eq('id', id)).error;
+        if(e) return e.message;
+        toast('Listing featured for ' + r.days + ' days');
+        await refresh();
+      }
+    });
+  } else {
+    openAction({
+      title: 'Reject boost request',
+      html: `<label class="f" for="bNote">Reason (optional)</label><textarea class="in" id="bNote" rows="2" maxlength="200" placeholder="Payment not received"></textarea>`,
+      cta: 'Reject', danger: true,
+      onOk: async () => {
+        const {error} = await sb.from('boost_requests').update({status:'rejected', note:$('#bNote').value.trim() || null, decided_at:new Date().toISOString()}).eq('id', id);
+        if(error) return error.message;
+        toast('Request rejected');
+        await refresh();
+      }
+    });
+  }
 }
 
 /* ---------- properties ---------- */
@@ -291,7 +360,7 @@ async function fetchProps(filter, asc){
   const base = 'full_name, phone, role, rera_number';
   let lastErr = null;
   for(const cols of [base + ', email', base]){
-    let q = sb.from('properties').select(`*, property_images(path, position), profiles(${cols})`)
+    let q = sb.from('properties').select(`*, property_images(path, position), profiles!owner_id(${cols})`)
       .order('created_at', {ascending:!!asc}).limit(150);
     if(filter) q = filter(q);
     const r = await q;
@@ -500,7 +569,8 @@ $('#stats').addEventListener('click', e => {
   setTab(b.dataset.go);
 });
 $('#panel').addEventListener('click', e => {
-  const b = e.target.closest('[data-act]'); if(b) doAct(b.dataset.act, +b.dataset.id);
+  const b = e.target.closest('[data-act]'); if(b){ doAct(b.dataset.act, +b.dataset.id); return; }
+  const bb = e.target.closest('[data-bact]'); if(bb) doBoost(bb.dataset.bact, +bb.dataset.id);
 });
 $('#panel').addEventListener('input', e => {
   if(e.target.id === 'fQ'){ S.q = e.target.value; renderList(); }
@@ -509,6 +579,7 @@ $('#panel').addEventListener('change', async e => {
   const t = e.target;
   if(t.id === 'fStatus'){ S.status = t.value; loadTab(); return; }
   if(t.id === 'eStatus'){ S.enqStatus = t.value; loadTab(); return; }
+  if(t.id === 'bStatus'){ S.boostStatus = t.value; loadTab(); return; }
   if(t.dataset.enq){
     const {error} = await sb.from('enquiries').update({status:t.value}).eq('id', t.dataset.enq);
     if(error) toast(error.message); else { toast('Enquiry updated'); loadStats(); }
